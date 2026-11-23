@@ -13,6 +13,7 @@ ACCOUNTS_FILE = DATA_DIR / "accounts.json"
 CONFIG_FILE = DATA_DIR / "config.json"
 
 LOG_BUFFER = deque(maxlen=500)
+LOG_TOTAL_COUNT = 0
 LOG_LOCK = threading.Lock()
 
 SYNC_LOCK = threading.Lock()
@@ -24,12 +25,13 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def log(msg):
+    global LOG_TOTAL_COUNT
     now = datetime.now()
     line = f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
-    
+
     with LOG_LOCK:
         LOG_BUFFER.append(line)
-        # 按日期实时写入本地日志文件 (格式: YYYYMMDD.log)
+        LOG_TOTAL_COUNT += 1
         try:
             date_str = now.strftime("%Y%m%d")
             daily_log_file = LOG_DIR / f"{date_str}.log"
@@ -41,10 +43,22 @@ def log(msg):
     print(line, flush=True)
 
 
-def get_logs(since=0):
+def get_logs_since(since_total: int = 0):
+    """
+    基于全局累计日志序号 since_total 返回增量日志。
+    即使 LOG_BUFFER 达到 500 上限淘汰旧日志，也能正确返回最新日志。
+    """
     with LOG_LOCK:
-        items = list(LOG_BUFFER)
-    return items[since:]
+        buf = list(LOG_BUFFER)
+        total = LOG_TOTAL_COUNT
+        buf_start_total = max(0, total - len(buf))
+
+        if since_total <= buf_start_total:
+            start_pos = 0
+        else:
+            start_pos = min(len(buf), since_total - buf_start_total)
+
+        return buf[start_pos:], total
 
 
 DEFAULT_CONFIG = {
@@ -55,12 +69,12 @@ DEFAULT_CONFIG = {
     "sync_watchlist": True,
     "sync_collection": True,
     "sync_lists": True,
-    "sync_playback": True,     # 继续观看/播放进度同步
-    "sync_hidden": True,       # 隐藏项目同步
-    "sync_likes": True,        # 点赞片单同步
+    "sync_playback": True,
+    "sync_hidden": True,
+    "sync_likes": True,
     "sync_interval": 1800,
     "request_sleep": 0.5,
-    "log_keep_days": 7,        # 日志保留天数 (可自定义)
+    "log_keep_days": 7,
     "public_url": "http://localhost:8080",
     "admin_token": "admin",
     "password_changed": False,
@@ -78,6 +92,8 @@ def load_config():
         merged = dict(DEFAULT_CONFIG)
         merged.update(cfg)
         cfg = merged
+    if not str(cfg.get("admin_token", "")).strip():
+        cfg["admin_token"] = "admin"
     return cfg
 
 
@@ -88,25 +104,29 @@ def save_config(cfg):
 
 
 def clean_old_logs():
-    """动态读取配置中指定的天数来清理旧日志文件"""
+    """按自然日 00:00:00 边界清理超过指定天数的旧日志文件"""
     try:
         cfg = load_config()
-        days_to_keep = int(cfg.get("log_keep_days", 7))
-        
+        days_to_keep = max(1, int(cfg.get("log_keep_days", 7)))
+
         now = datetime.now()
-        cutoff_date = now - timedelta(days=days_to_keep)
+        cutoff_date = (now - timedelta(days=days_to_keep)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
         for log_file in LOG_DIR.glob("*.log"):
             stem = log_file.stem
             if len(stem) == 8 and stem.isdigit():
                 file_date = datetime.strptime(stem, "%Y%m%d")
                 if file_date < cutoff_date:
                     log_file.unlink()
-                    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 清理超过 {days_to_keep} 天的过期日志文件: {log_file.name}", flush=True)
+                    print(
+                        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 清理超过 {days_to_keep} 天的过期日志文件: {log_file.name}",
+                        flush=True,
+                    )
     except Exception as e:
         print(f"清理旧日志异常: {e}", flush=True)
 
 
-# 必须在 load_config 定义之后再调用启动清理
 clean_old_logs()
 
 
@@ -129,7 +149,7 @@ def load_accounts():
                         "client_secret": acc.get("client_secret", ""),
                         "access_token": acc.get("access_token", ""),
                         "refresh_token": acc.get("refresh_token", ""),
-                        "expires_at": acc.get("expires_at", 0)
+                        "expires_at": acc.get("expires_at", 0),
                     }
             return converted
         elif isinstance(raw, dict):
@@ -148,23 +168,6 @@ def save_accounts(accounts):
         json.dump(accounts, f, indent=2, ensure_ascii=False)
 
 
-def get_account_credential(account_name: str):
-    accounts = load_accounts()
-    cfg = load_config()
-    master_name = cfg.get("master_account", "main")
-    target = accounts.get(account_name, {})
-    master = accounts.get(master_name, {})
-
-    cid = (target.get("client_id") or "").strip()
-    csec = (target.get("client_secret") or "").strip()
-    if not cid:
-        cid = (master.get("client_id") or "").strip()
-        csec = (master.get("client_secret") or "").strip()
-    if not cid:
-        raise ValueError("缺少 Trakt Client ID，请在主账号里填写")
-    return cid, csec
-
-
 def parse_dt(s):
     if not s:
         return None
@@ -181,6 +184,7 @@ class Trakt:
         self.client_secret = cfg.get("client_secret", "")
         self.access_token = cfg["access_token"]
         self.refresh_token = cfg["refresh_token"]
+        self.expires_at = cfg.get("expires_at", 0)
         self.cfg = cfg
 
     def headers(self):
@@ -189,8 +193,29 @@ class Trakt:
             "trakt-api-version": "2",
             "trakt-api-key": self.client_id,
             "Authorization": f"Bearer {self.access_token}",
-            "User-Agent": "Trakt-Multi-Sync/v3.1.0"
+            "User-Agent": "Trakt-Multi-Sync/v3.2.0",
         }
+
+    def ensure_valid_token(self, refresh_ahead_seconds: int = 3600):
+        """
+        发现 expires_at 已过期或将在 refresh_ahead_seconds 内到期时，主动刷新 Token。
+        若没有 refresh_token，则跳过主动刷新（交由后续请求或 401 处理）。
+        """
+        if not self.refresh_token:
+            return
+        try:
+            exp = float(self.expires_at or 0)
+        except (TypeError, ValueError):
+            exp = 0.0
+
+        now = time.time()
+        if exp <= 0 or now >= (exp - refresh_ahead_seconds):
+            if now >= exp:
+                log(f"[{self.name}] 检测到 Token 已过期 (expires_at={exp})，准备主动刷新...")
+            else:
+                remain = int(exp - now)
+                log(f"[{self.name}] 检测到 Token 将在 {remain} 秒内到期，准备主动续期...")
+            self.refresh()
 
     def refresh(self):
         log(f"[{self.name}] 正在刷新 access_token ...")
@@ -206,15 +231,21 @@ class Trakt:
             r.raise_for_status()
             data = r.json()
             self.access_token = data["access_token"]
-            self.refresh_token = data["refresh_token"]
+            if data.get("refresh_token"):
+                self.refresh_token = data["refresh_token"]
+            expires_at = time.time() + int(data.get("expires_in", 7776000))
+            self.expires_at = expires_at
+
             self.cfg["access_token"] = self.access_token
             self.cfg["refresh_token"] = self.refresh_token
+            self.cfg["expires_at"] = expires_at
 
-            accounts = load_accounts()
-            if self.name in accounts:
-                accounts[self.name]["access_token"] = self.access_token
-                accounts[self.name]["refresh_token"] = self.refresh_token
-                save_accounts(accounts)
+            latest_accounts = load_accounts()
+            if self.name in latest_accounts:
+                latest_accounts[self.name]["access_token"] = self.access_token
+                latest_accounts[self.name]["refresh_token"] = self.refresh_token
+                latest_accounts[self.name]["expires_at"] = expires_at
+                save_accounts(latest_accounts)
                 log(f"[{self.name}] 刷新后的 token 已成功持久化落盘")
         except requests.exceptions.HTTPError as he:
             err_text = he.response.text if he.response is not None else str(he)
@@ -225,6 +256,7 @@ class Trakt:
             raise
 
     def _req(self, method, path, **kwargs):
+        self.ensure_valid_token()
         for attempt in range(3):
             try:
                 r = requests.request(method, f"{BASE}{path}", headers=self.headers(), timeout=60, **kwargs)
@@ -268,10 +300,31 @@ class Trakt:
     def post(self, path, body):
         return self._req("POST", path, json=body)
 
+    def put(self, path, body):
+        return self._req("PUT", path, json=body)
+
+
+def fetch_paged_list_items(client: Trakt, base_url: str, sleep: float):
+    """分页拉取片单条目，避免超过单页上限时漏数据"""
+    all_items = []
+    page = 1
+    limit = 500
+    sep = "&" if "?" in base_url else "?"
+    while True:
+        chunk = client.get(f"{base_url}{sep}page={page}&limit={limit}")
+        if not isinstance(chunk, list) or not chunk:
+            break
+        all_items.extend(chunk)
+        if len(chunk) < limit:
+            break
+        page += 1
+        time.sleep(sleep)
+    return all_items
+
 
 def fetch_all(t: Trakt, cfg):
     data = {}
-    sleep = cfg["request_sleep"]
+    sleep = float(cfg.get("request_sleep", 0.5))
     log(f"[{t.name}] 开始拉取各项云端数据...")
 
     # 1. 观看历史
@@ -326,7 +379,7 @@ def fetch_all(t: Trakt, cfg):
             lists_data = {}
             for lst in lists:
                 slug = lst["ids"]["slug"]
-                items = t.get(f"/users/me/lists/{slug}/items?extended=min&limit=1000")
+                items = fetch_paged_list_items(t, f"/users/me/lists/{slug}/items?extended=min", sleep)
                 lists_data[lst["name"]] = {"info": lst, "items": items}
                 time.sleep(sleep)
             data["lists_data"] = lists_data
@@ -374,8 +427,9 @@ def fetch_all(t: Trakt, cfg):
                     user_slug = lst.get("user", {}).get("ids", {}).get("slug") or lst.get("user", {}).get("username")
                     list_slug = lst["ids"].get("slug")
                     if user_slug and list_slug:
-                        items = t.get(f"/users/{user_slug}/lists/{list_slug}/items?extended=min&limit=1000")
-                        liked_data[list_slug] = {"info": lst, "items": items, "user": user_slug}
+                        key = f"{user_slug}/{list_slug}"
+                        items = fetch_paged_list_items(t, f"/users/{user_slug}/lists/{list_slug}/items?extended=min", sleep)
+                        liked_data[key] = {"info": lst, "items": items, "user": user_slug, "slug": list_slug}
                         time.sleep(sleep)
             data["liked_lists"] = liked_data
             log(f"[{t.name}] ✓ 点赞公共片单拉取成功 (共 {len(liked_data)} 个)")
@@ -480,8 +534,8 @@ def diff_collection(src_shows, src_movies, dst_shows, dst_movies):
 def diff_lists(src_lists_data, dst_lists_data, dst_client: Trakt):
     for name, src_lst in src_lists_data.items():
         src_items = src_lst["items"]
+        info = src_lst["info"]
         if name not in dst_lists_data:
-            info = src_lst["info"]
             try:
                 created = dst_client.post("/users/me/lists", {
                     "name": name,
@@ -502,8 +556,27 @@ def diff_lists(src_lists_data, dst_lists_data, dst_client: Trakt):
                 log(f"  lists: [失败] 创建片单《{name}》异常: {e}")
         else:
             dst_lst = dst_lists_data[name]
+            dst_info = dst_lst["info"]
+            dst_slug = dst_info["ids"]["slug"]
+
+            src_desc = info.get("description", "") or ""
+            dst_desc = dst_info.get("description", "") or ""
+            src_priv = info.get("privacy", "private")
+            dst_priv = dst_info.get("privacy", "private")
+            if src_desc != dst_desc or src_priv != dst_priv:
+                try:
+                    dst_client.put(f"/users/me/lists/{dst_slug}", {
+                        "name": name,
+                        "description": src_desc,
+                        "privacy": src_priv,
+                        "display_numbers": info.get("display_numbers", False),
+                        "allow_comments": info.get("allow_comments", True),
+                    })
+                    log(f"  lists: [更新] [{dst_client.name}] 片单《{name}》元信息已对齐")
+                except Exception as e:
+                    log(f"  lists: [警告] 更新片单《{name}》元信息失败: {e}")
+
             dst_items = dst_lst["items"]
-            dst_slug = dst_lst["info"]["ids"]["slug"]
             dst_movie_ids = {x["movie"]["ids"]["trakt"] for x in dst_items if x.get("type") == "movie"}
             dst_show_ids = {x["show"]["ids"]["trakt"] for x in dst_items if x.get("type") == "show"}
             movies = [{"ids": x["movie"]["ids"]} for x in src_items
@@ -518,7 +591,6 @@ def diff_lists(src_lists_data, dst_lists_data, dst_client: Trakt):
                     log(f"  lists: [失败] 往片单《{name}》补入条目异常: {e}")
 
 
-# 播放进度双向对齐 (Continue Watching)
 def sync_playback_progress(a: Trakt, b: Trakt, a_playback, b_playback):
     log(f"  [playback] 开始对齐 [{a.name}] -> [{b.name}] 的播放进度...")
     b_items = {}
@@ -543,7 +615,7 @@ def sync_playback_progress(a: Trakt, b: Trakt, a_playback, b_playback):
                 try:
                     res = b.post("/scrobble/pause", {
                         "movie": {"ids": movie_info["ids"]},
-                        "progress": progress
+                        "progress": progress,
                     })
                     count_synced += 1
                     log(f"    ✓ 成功同步电影进度 [{movie_info.get('title')}] 到 [{b.name}]，进度: {progress}% -> 响应: {res}")
@@ -558,13 +630,13 @@ def sync_playback_progress(a: Trakt, b: Trakt, a_playback, b_playback):
                 try:
                     payload = {
                         "episode": {"ids": episode_info["ids"]},
-                        "progress": progress
+                        "progress": progress,
                     }
                     if show_info:
                         payload["show"] = {"ids": show_info["ids"]}
                     res = b.post("/scrobble/pause", payload)
                     count_synced += 1
-                    show_title = show_info.get('title', '未知剧集') if show_info else '未知剧集'
+                    show_title = show_info.get("title", "未知剧集") if show_info else "未知剧集"
                     log(f"    ✓ 成功同步剧集进度 [{show_title} S{episode_info.get('season')}E{episode_info.get('number')}] 到 [{b.name}]，进度: {progress}% -> 响应: {res}")
                 except Exception as e:
                     log(f"    ❌ 同步剧集进度失败: {e}")
@@ -591,7 +663,7 @@ def sync_hidden_items(a: Trakt, b: Trakt, a_hidden, b_hidden):
             if item.get("type") == "movie" and "movie" in item:
                 movie_info = item["movie"]
                 mid = movie_info["ids"]["trakt"]
-                title = movie_info.get('title', '未知电影')
+                title = movie_info.get("title", "未知电影")
                 if ("movie", mid) not in b_ids:
                     try:
                         res = b.post(f"/users/hidden/{section}", {"movies": [{"ids": movie_info["ids"]}]})
@@ -605,7 +677,7 @@ def sync_hidden_items(a: Trakt, b: Trakt, a_hidden, b_hidden):
             elif item.get("type") == "show" and "show" in item:
                 show_info = item["show"]
                 sid = show_info["ids"]["trakt"]
-                title = show_info.get('title', '未知剧集')
+                title = show_info.get("title", "未知剧集")
                 if ("show", sid) not in b_ids:
                     try:
                         res = b.post(f"/users/hidden/{section}", {"shows": [{"ids": show_info["ids"]}]})
@@ -625,15 +697,17 @@ def sync_hidden_items(a: Trakt, b: Trakt, a_hidden, b_hidden):
 def sync_liked_lists(a: Trakt, b: Trakt, a_likes, b_likes):
     log(f"  [likes] 开始对齐 [{a.name}] -> [{b.name}] 的点赞片单...")
     count_liked = 0
-    for slug, data in a_likes.items():
-        if slug not in b_likes:
+    for full_key, data in a_likes.items():
+        if full_key not in b_likes:
             info = data["info"]
             items = data["items"]
-            list_name = info.get('name', slug)
+            user_slug = data["user"]
+            list_slug = data["slug"]
+            list_name = info.get("name", full_key)
             try:
-                res = b.post(f"/users/likes/lists/{data['user']}/{slug}", {})
+                res = b.post(f"/users/likes/lists/{user_slug}/{list_slug}", {})
                 count_liked += 1
-                log(f"  [likes] [成功] [{b.name}] 成功点赞/关注来自 [{data['user']}] 的公共片单《{list_name}》 -> 响应: {res}")
+                log(f"  [likes] [成功] [{b.name}] 成功点赞/关注来自 [{user_slug}] 的公共片单《{list_name}》 -> 响应: {res}")
             except Exception as like_err:
                 log(f"  [likes] ⚠️ 直接点赞片单《{list_name}》未成功，尝试在 [{b.name}] 创建镜像片单... 原因: {like_err}")
                 try:
@@ -658,10 +732,10 @@ def sync_liked_lists(a: Trakt, b: Trakt, a_likes, b_likes):
 
 def sync_pair(a: Trakt, b: Trakt, a_data, b_data, cfg):
     log(f"---------- 开始双向同步: [{a.name}] <=> [{b.name}] ----------")
-    sleep = cfg["request_sleep"]
+    sleep = float(cfg.get("request_sleep", 0.5))
 
-    # 1. 观看历史
-    if cfg["sync_watched"]:
+	# 1. 观看历史
+    if cfg.get("sync_watched"):
         try:
             a_shows, a_movies = build_watched_index(a_data)
             b_shows, b_movies = build_watched_index(b_data)
@@ -683,7 +757,7 @@ def sync_pair(a: Trakt, b: Trakt, a_data, b_data, cfg):
         time.sleep(sleep)
 
     # 2. 评分
-    if cfg["sync_ratings"]:
+    if cfg.get("sync_ratings"):
         try:
             a_rs, a_rm = build_ratings_index(a_data)
             b_rs, b_rm = build_ratings_index(b_data)
@@ -706,7 +780,7 @@ def sync_pair(a: Trakt, b: Trakt, a_data, b_data, cfg):
         time.sleep(sleep)
 
     # 3. 追剧清单
-    if cfg["sync_watchlist"]:
+    if cfg.get("sync_watchlist"):
         try:
             a_ws, a_wm = build_watchlist_index(a_data)
             b_ws, b_wm = build_watchlist_index(b_data)
@@ -757,7 +831,6 @@ def sync_pair(a: Trakt, b: Trakt, a_data, b_data, cfg):
         except Exception as e:
             log(f"  ❌ lists 同步发生异常: {e}")
         time.sleep(sleep)
-
     # 6. 播放进度 (继续观看)
     if cfg.get("sync_playback"):
         try:
@@ -797,15 +870,14 @@ def run_sync(dry_run=False):
     try:
         LAST_SYNC_STATUS["running"] = True
         LAST_SYNC_STATUS["last_error"] = None
-        
-        # 每次运行同步时顺便执行一次过期日志清理检查
+
         clean_old_logs()
-        
+
         cfg = load_config()
         accounts = load_accounts()
 
         master_name = cfg["master_account"]
-        slave_names = list(cfg["slave_accounts"])
+        slave_names = [s for s in cfg["slave_accounts"] if s != master_name]
 
         if not master_name:
             log("❌ 未指定主账号 (master_account)，请前往 Web 网页端配置并保存。")
@@ -814,12 +886,17 @@ def run_sync(dry_run=False):
             log(f"❌ 主账号 [{master_name}] 未在已授权账号列表中找到，请先完成该账号授权。")
             return
 
-        clients = {master_name: Trakt(master_name, accounts[master_name])}
-        for s in slave_names:
-            if s in accounts:
-                clients[s] = Trakt(s, accounts[s])
-            else:
-                log(f"⚠️ 从账号 [{s}] 未找到授权记录，将被跳过。")
+        clients = {}
+        for acc_name in [master_name] + slave_names:
+            if acc_name in accounts:
+                client = Trakt(acc_name, accounts[acc_name])
+                try:
+                    client.ensure_valid_token()
+                except Exception as e:
+                    log(f"⚠️ 账号 [{acc_name}] 主动预刷新失败，后续请求将按原 Token 重试: {e}")
+                clients[acc_name] = client
+            elif acc_name != master_name:
+                log(f"⚠️ 从账号 [{acc_name}] 未找到授权记录，将被跳过。")
 
         log(f"🚀 开始执行星型双向同步，当前有效客户端数量: {len(clients)} (主账号: {master_name}, 从账号: {slave_names})")
 
@@ -842,7 +919,6 @@ def run_sync(dry_run=False):
                 log(f"❌ {err_msg}")
                 LAST_SYNC_STATUS["last_error"] = err_msg
 
-        save_accounts(accounts)
         LAST_SYNC_STATUS["last_run"] = time.strftime("%Y-%m-%d %H:%M:%S")
         log("🎉 本轮星型双向同步流程全部顺利结束。")
     except Exception as e:

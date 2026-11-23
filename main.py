@@ -10,17 +10,17 @@ import requests
 import sync_engine as se
 from apscheduler.schedulers.background import BackgroundScheduler
 
-app = FastAPI(title="Trakt Multi Sync", version="v3.1.0")
+app = FastAPI(title="Trakt Multi Sync", version="v3.2.0")
+
+static_dir = Path("static")
+static_dir.mkdir(exist_ok=True)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 DATA_DIR = Path("./data")
 DATA_DIR.mkdir(exist_ok=True)
 ACCOUNT_PATH = DATA_DIR / "accounts.json"
 
-# Device Code 临时存储池：device_code -> session info
 device_sessions = {}
-
-# 登录 Cookie 有效期：半小时（1800 秒）
 COOKIE_MAX_AGE = 30 * 60
 
 
@@ -42,7 +42,7 @@ def load_accounts() -> dict:
                         "client_secret": acc.get("client_secret", ""),
                         "access_token": acc.get("access_token", ""),
                         "refresh_token": acc.get("refresh_token", ""),
-                        "expires_at": acc.get("expires_at", 0)
+                        "expires_at": acc.get("expires_at", 0),
                     }
             return converted
         elif isinstance(raw, dict):
@@ -65,18 +65,17 @@ async def sync_task():
 
 
 def run_background_sync():
-    """后台定时触发任务的包装函数"""
+    """后台定时任务直接调用同步引擎，由 SYNC_LOCK 保证互斥"""
     if se.LAST_SYNC_STATUS["running"]:
         se.log("上一轮同步仍在进行中，跳过本次定时触发。")
         return
-    asyncio.run(sync_task())
+    se.run_sync()
 
 
-# ==================== 定时任务调度器初始化与管理 ====================
 scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
 
+
 def setup_scheduler():
-    """根据当前配置的 sync_interval 初始化或刷新后台定时任务"""
     try:
         cfg = se.load_config()
         interval = int(cfg.get("sync_interval", 1800))
@@ -90,17 +89,16 @@ def setup_scheduler():
     if interval > 0:
         scheduler.add_job(
             run_background_sync,
-            'interval',
+            "interval",
             seconds=interval,
             id=job_id,
-            replace_existing=True
+            replace_existing=True,
         )
         se.log(f"后台定时同步任务已加载/更新，触发间隔: {interval} 秒")
 
-# 启动调度器
+
 setup_scheduler()
 scheduler.start()
-# =========================================================================
 
 
 def _extract_token(admin_token: Optional[str], authorization: Optional[str]) -> Optional[str]:
@@ -111,26 +109,29 @@ def _extract_token(admin_token: Optional[str], authorization: Optional[str]) -> 
     return None
 
 
-# ==================== 统一鉴权依赖函数 (安全加固核心) ====================
+def _is_https_request(request: Request) -> bool:
+    xf_proto = (request.headers.get("x-forwarded-proto") or "").lower()
+    if xf_proto:
+        return xf_proto.split(",")[0].strip() == "https"
+    return request.url.scheme == "https"
+
+
 def verify_admin(
     admin_token: Optional[str] = Cookie(default=None),
-    authorization: Optional[str] = Header(default=None)
+    authorization: Optional[str] = Header(default=None),
 ):
-    """校验客户端请求是否携带了合法的管理员 Cookie 或 Bearer Token"""
     cfg = se.load_config()
     expected = str(cfg.get("admin_token", "admin")).strip()
     token = _extract_token(admin_token, authorization)
     if not token or token != expected:
         raise HTTPException(status_code=401, detail="未授权访问，请先登录")
     return True
-# =========================================================================
 
 
-# ==================== 登录鉴权相关接口 ====================
 @app.get("/api/me")
 async def api_me(
     admin_token: Optional[str] = Cookie(default=None),
-    authorization: Optional[str] = Header(default=None)
+    authorization: Optional[str] = Header(default=None),
 ):
     cfg = se.load_config()
     expected = str(cfg.get("admin_token", "admin")).strip()
@@ -153,8 +154,9 @@ async def api_login(request: Request, response: Response):
                 value=expected,
                 path="/",
                 httponly=True,
+                secure=_is_https_request(request),
                 max_age=COOKIE_MAX_AGE,
-                samesite="lax"
+                samesite="lax",
             )
             return JSONResponse({"ok": True, "token": expected})
         return JSONResponse({"ok": False, "msg": "密码错误"}, status_code=401)
@@ -163,10 +165,15 @@ async def api_login(request: Request, response: Response):
 
 
 @app.post("/api/logout")
-async def api_logout(response: Response):
-    response.delete_cookie(key="admin_token", path="/")
+async def api_logout(request: Request, response: Response):
+    response.delete_cookie(
+        key="admin_token",
+        path="/",
+        secure=_is_https_request(request),
+        samesite="lax",
+    )
     return JSONResponse({"ok": True})
-# =========================================================================
+
 
 @app.get("/api/health")
 async def api_health():
@@ -179,8 +186,6 @@ async def index():
     return html
 
 
-# ==================== 受保护的后台管理 API 接口 ====================
-
 @app.get("/api/status")
 async def api_status(auth: bool = Depends(verify_admin)):
     return JSONResponse({"running": se.LAST_SYNC_STATUS["running"]})
@@ -188,8 +193,8 @@ async def api_status(auth: bool = Depends(verify_admin)):
 
 @app.get("/api/logs")
 async def api_logs(since: int = 0, auth: bool = Depends(verify_admin)):
-    lines = se.get_logs(since)
-    return JSONResponse({"logs": lines, "total": len(se.LOG_BUFFER)})
+    lines, total = se.get_logs_since(since)
+    return JSONResponse({"logs": lines, "total": total})
 
 
 @app.post("/api/start_sync")
@@ -200,13 +205,12 @@ async def api_start_sync(auth: bool = Depends(verify_admin)):
     return JSONResponse({"ok": True, "msg": "已启动同步任务"})
 
 
-# ---------- 统一走 PIN（Device Code）授权接口 ----------
 @app.post("/api/oauth/device/start")
 async def api_oauth_device_start(
-    remark: str = Form(...), 
-    client_id: str = Form(...), 
+    remark: str = Form(...),
+    client_id: str = Form(...),
     client_secret: str = Form(""),
-    auth: bool = Depends(verify_admin)
+    auth: bool = Depends(verify_admin),
 ):
     remark = remark.strip()
     client_id = client_id.strip()
@@ -218,7 +222,7 @@ async def api_oauth_device_start(
     headers_base = {
         "trakt-api-version": "2",
         "trakt-api-key": client_id,
-        "User-Agent": "Trakt Multi Sync/v3.1.0"
+        "User-Agent": "Trakt Multi Sync/v3.2.0",
     }
     dev_payload = {"client_id": client_id}
     if client_secret:
@@ -229,7 +233,7 @@ async def api_oauth_device_start(
             "https://trakt.tv/oauth/device/code",
             json=dev_payload,
             headers=headers_base,
-            timeout=15
+            timeout=15,
         )
         r_dev.raise_for_status()
         dev_info = r_dev.json()
@@ -243,7 +247,7 @@ async def api_oauth_device_start(
         "client_id": client_id,
         "client_secret": client_secret,
         "exp": time.time() + int(dev_info.get("expires_in", 600)),
-        "interval": max(3, int(dev_info.get("interval", 5)))
+        "interval": max(3, int(dev_info.get("interval", 5))),
     }
 
     se.log(f"账号 [{remark}] 申请到 PIN={dev_info['user_code']}，请在浏览器打开 https://trakt.tv/activate 输入验证码")
@@ -252,7 +256,7 @@ async def api_oauth_device_start(
         "user_code": dev_info["user_code"],
         "device_code": device_code,
         "verification_url": dev_info.get("verification_url", "https://trakt.tv/activate"),
-        "interval": dev_info.get("interval", 5)
+        "interval": dev_info.get("interval", 5),
     })
 
 
@@ -269,12 +273,11 @@ async def api_oauth_device_poll(device_code: str, auth: bool = Depends(verify_ad
     client_secret = sess["client_secret"]
     remark = sess["remark"]
 
-    # Trakt 官方 Device Token 兼容载荷（同时传入 device_code 与 code 确保万无一失）
     poll_payload = {
         "client_id": client_id,
         "device_code": device_code,
         "code": device_code,
-        "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
     }
     if client_secret:
         poll_payload["client_secret"] = client_secret
@@ -283,7 +286,7 @@ async def api_oauth_device_poll(device_code: str, auth: bool = Depends(verify_ad
         "Content-Type": "application/json",
         "trakt-api-version": "2",
         "trakt-api-key": client_id,
-        "User-Agent": "Trakt Multi Sync/v3.1.0"
+        "User-Agent": "Trakt Multi Sync/v3.2.0",
     }
 
     try:
@@ -291,7 +294,7 @@ async def api_oauth_device_poll(device_code: str, auth: bool = Depends(verify_ad
             "https://trakt.tv/oauth/device/token",
             json=poll_payload,
             headers=headers_poll,
-            timeout=15
+            timeout=15,
         )
     except Exception as e:
         se.log(f"轮询网络请求异常: {e}")
@@ -299,7 +302,7 @@ async def api_oauth_device_poll(device_code: str, auth: bool = Depends(verify_ad
 
     code = pr.status_code
     text = pr.text.strip()
-    
+
     if code == 200:
         token_data = pr.json()
         accounts = load_accounts()
@@ -308,7 +311,7 @@ async def api_oauth_device_poll(device_code: str, auth: bool = Depends(verify_ad
             "client_secret": client_secret,
             "access_token": token_data["access_token"],
             "refresh_token": token_data["refresh_token"],
-            "expires_at": time.time() + token_data.get("expires_in", 7776000)
+            "expires_at": time.time() + token_data.get("expires_in", 7776000),
         }
         se.save_accounts(accounts)
         device_sessions.pop(device_code, None)
@@ -323,9 +326,8 @@ async def api_oauth_device_poll(device_code: str, auth: bool = Depends(verify_ad
         err_json = pr.json()
     except Exception:
         pass
-    
+
     err = err_json.get("error")
-    
     if err and err != "authorization_pending":
         se.log(f"⚠️ 轮询状态响应 [{code}] error={err}, full_resp={text}")
 
@@ -353,9 +355,27 @@ async def api_list_accounts(auth: bool = Depends(verify_admin)):
             "remark": name,
             "client_id": (a.get("client_id") or "")[:10] + "...",
             "expires_at": expires_at,
-            "expired": time.time() > expires_at
+            "expired": time.time() > expires_at,
         })
     return JSONResponse({"accounts": out})
+
+
+@app.post("/api/refresh_account")
+async def api_refresh_account(remark: str = Form(...), auth: bool = Depends(verify_admin)):
+    remark = remark.strip()
+    accs = load_accounts()
+    acc = accs.get(remark)
+    if not isinstance(acc, dict):
+        return JSONResponse({"ok": False, "msg": f"账号 [{remark}] 不存在"}, status_code=404)
+    if not acc.get("refresh_token"):
+        return JSONResponse({"ok": False, "msg": f"账号 [{remark}] 缺少 refresh_token，请重新 PIN 授权"}, status_code=400)
+
+    try:
+        client = se.Trakt(remark, acc)
+        await asyncio.to_thread(client.refresh)
+        return JSONResponse({"ok": True, "msg": f"账号 [{remark}] Token 刷新成功"})
+    except Exception as e:
+        return JSONResponse({"ok": False, "msg": f"刷新失败: {e}"}, status_code=400)
 
 
 @app.post("/api/del_account")
@@ -377,13 +397,17 @@ async def api_get_config(auth: bool = Depends(verify_admin)):
 async def api_set_config(request: Request, auth: bool = Depends(verify_admin)):
     try:
         body = await request.json()
+        new_token = str(body.get("admin_token", "")).strip()
+        if not new_token:
+            return JSONResponse({"ok": False, "msg": "管理密码不能为空"}, status_code=400)
+
         cfg = se.load_config()
         cfg.update(body)
+        cfg["admin_token"] = new_token
+        cfg["slave_accounts"] = [s for s in cfg.get("slave_accounts", []) if s != cfg.get("master_account")]
         se.save_config(cfg)
-        
-        # 当用户在后台修改并保存配置时，立刻动态重置 APScheduler 定时任务间隔
+
         setup_scheduler()
-        
         se.log("同步配置已更新并成功刷新定时任务")
         return JSONResponse({"ok": True})
     except Exception as e:
@@ -392,4 +416,10 @@ async def api_set_config(request: Request, auth: bool = Depends(verify_admin)):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8080)
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=8080,
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+    )
