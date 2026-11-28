@@ -10,15 +10,15 @@ import requests
 import sync_engine as se
 from apscheduler.schedulers.background import BackgroundScheduler
 
-app = FastAPI(title="Trakt Multi Sync", version="v3.2.0")
+app = FastAPI(title="Trakt Multi Sync", version="v3.2.1")
 
 static_dir = Path("static")
 static_dir.mkdir(exist_ok=True)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
-DATA_DIR = Path("./data")
-DATA_DIR.mkdir(exist_ok=True)
-ACCOUNT_PATH = DATA_DIR / "accounts.json"
+DATA_DIR = se.DATA_DIR
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+ACCOUNT_PATH = se.ACCOUNTS_FILE
 
 device_sessions = {}
 COOKIE_MAX_AGE = 30 * 60
@@ -201,6 +201,7 @@ async def api_logs(since: int = 0, auth: bool = Depends(verify_admin)):
 async def api_start_sync(auth: bool = Depends(verify_admin)):
     if se.LAST_SYNC_STATUS["running"]:
         return JSONResponse({"ok": False, "msg": "同步正在运行中，请勿重复触发"})
+    se.LAST_SYNC_STATUS["running"] = True
     asyncio.create_task(sync_task())
     return JSONResponse({"ok": True, "msg": "已启动同步任务"})
 
@@ -222,7 +223,7 @@ async def api_oauth_device_start(
     headers_base = {
         "trakt-api-version": "2",
         "trakt-api-key": client_id,
-        "User-Agent": "Trakt Multi Sync/v3.2.0",
+        "User-Agent": "Trakt Multi Sync/v3.2.1",
     }
     dev_payload = {"client_id": client_id}
     if client_secret:
@@ -286,7 +287,7 @@ async def api_oauth_device_poll(device_code: str, auth: bool = Depends(verify_ad
         "Content-Type": "application/json",
         "trakt-api-version": "2",
         "trakt-api-key": client_id,
-        "User-Agent": "Trakt Multi Sync/v3.2.0",
+        "User-Agent": "Trakt Multi Sync/v3.2.1",
     }
 
     try:
@@ -363,18 +364,25 @@ async def api_list_accounts(auth: bool = Depends(verify_admin)):
 @app.post("/api/refresh_account")
 async def api_refresh_account(remark: str = Form(...), auth: bool = Depends(verify_admin)):
     remark = remark.strip()
+    se.log(f"[{remark}] 手动触发刷新 Token...")
     accs = load_accounts()
     acc = accs.get(remark)
     if not isinstance(acc, dict):
-        return JSONResponse({"ok": False, "msg": f"账号 [{remark}] 不存在"}, status_code=404)
+        msg = f"账号 [{remark}] 不存在"
+        se.log(f"❌ [{remark}] 手动刷新 Token 失败: {msg}")
+        return JSONResponse({"ok": False, "msg": msg}, status_code=404)
     if not acc.get("refresh_token"):
-        return JSONResponse({"ok": False, "msg": f"账号 [{remark}] 缺少 refresh_token，请重新 PIN 授权"}, status_code=400)
+        msg = f"账号 [{remark}] 缺少 refresh_token，请重新 PIN 授权"
+        se.log(f"❌ [{remark}] 手动刷新 Token 失败: {msg}")
+        return JSONResponse({"ok": False, "msg": msg}, status_code=400)
 
     try:
         client = se.Trakt(remark, acc)
         await asyncio.to_thread(client.refresh)
+        se.log(f"✅ [{remark}] 手动刷新 Token 成功")
         return JSONResponse({"ok": True, "msg": f"账号 [{remark}] Token 刷新成功"})
     except Exception as e:
+        se.log(f"❌ [{remark}] 手动刷新 Token 失败: {e}")
         return JSONResponse({"ok": False, "msg": f"刷新失败: {e}"}, status_code=400)
 
 

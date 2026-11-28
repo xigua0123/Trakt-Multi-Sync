@@ -107,7 +107,7 @@ def clean_old_logs():
     """按自然日 00:00:00 边界清理超过指定天数的旧日志文件"""
     try:
         cfg = load_config()
-        days_to_keep = max(1, int(cfg.get("log_keep_days", 7)))
+        days_to_keep = max(1, int(cfg.get("log_keep_days", 7)) - 1)
 
         now = datetime.now()
         cutoff_date = (now - timedelta(days=days_to_keep)).replace(
@@ -193,7 +193,7 @@ class Trakt:
             "trakt-api-version": "2",
             "trakt-api-key": self.client_id,
             "Authorization": f"Bearer {self.access_token}",
-            "User-Agent": "Trakt-Multi-Sync/v3.2.0",
+            "User-Agent": "Trakt-Multi-Sync/v3.2.1",
         }
 
     def ensure_valid_token(self, refresh_ahead_seconds: int = 3600):
@@ -734,7 +734,7 @@ def sync_pair(a: Trakt, b: Trakt, a_data, b_data, cfg):
     log(f"---------- 开始双向同步: [{a.name}] <=> [{b.name}] ----------")
     sleep = float(cfg.get("request_sleep", 0.5))
 
-	# 1. 观看历史
+    # 1. 观看历史
     if cfg.get("sync_watched"):
         try:
             a_shows, a_movies = build_watched_index(a_data)
@@ -831,6 +831,7 @@ def sync_pair(a: Trakt, b: Trakt, a_data, b_data, cfg):
         except Exception as e:
             log(f"  ❌ lists 同步发生异常: {e}")
         time.sleep(sleep)
+
     # 6. 播放进度 (继续观看)
     if cfg.get("sync_playback"):
         try:
@@ -867,8 +868,8 @@ def run_sync(dry_run=False):
     if not SYNC_LOCK.acquire(blocking=False):
         log("⚠️ 已有其他同步任务正在运行中，跳过本轮触发。")
         return
+    LAST_SYNC_STATUS["running"] = True
     try:
-        LAST_SYNC_STATUS["running"] = True
         LAST_SYNC_STATUS["last_error"] = None
 
         clean_old_logs()

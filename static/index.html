@@ -475,7 +475,7 @@ function cancelAuth() {
 }
 
 async function delAccount(remark) {
-  if(!confirm(`确定删除账号 ${remark} 吗？`)) return;
+  if(!confirm(`确定删除账号 ${String(remark ?? "")} 吗？`)) return;
   const fd = new FormData();
   fd.append("remark", remark);
   const r = await authFetch('/api/del_account', {method: 'POST', body: fd});
@@ -547,14 +547,16 @@ async function saveConfig() {
     if (!r.ok) return;
     const j = await r.json();
     if(j.ok) {
+      try {
+        await fetch('/api/login', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({password: newToken})
+        });
+      } catch(_) {}
       setAuthToken(newToken);
-      await fetch('/api/login', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({password: newToken})
-      });
       alert("配置保存成功！");
-      loadConfig();
+      await loadConfig();
     } else {
       alert("保存失败: " + (j.msg || "未知错误"));
     }
@@ -564,7 +566,16 @@ async function saveConfig() {
 }
 
 async function triggerSync() {
-  await authFetch('/api/start_sync', {method: 'POST'});
+  const btn = document.getElementById('btnRunSync');
+  if (btn) btn.disabled = true;
+  try {
+    await authFetch('/api/start_sync', {method: 'POST'});
+    await pollStatusAndLogs();
+  } finally {
+    if (btn && document.getElementById('statusText')?.innerText !== "同步运行中...") {
+      btn.disabled = false;
+    }
+  }
 }
 
 async function pollStatusAndLogs() {
